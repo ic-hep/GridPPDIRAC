@@ -8,6 +8,7 @@ import re
 from DIRAC import gConfig, gLogger, S_OK
 from DIRAC.ConfigurationSystem.Client.CSAPI import CSAPI
 from GridPPDIRAC.Core.Security.MultiVOMSService import MultiVOMSService
+from GridPPDIRAC.Core.Security.MultiIAMService import MultiIAMService
 cn_sanitiser = re.compile('[^a-z._ ]')
 cn_regex = re.compile('/CN=(?P<cn>[^/]*)')
 cn_multispace = re.compile(' +')
@@ -74,7 +75,9 @@ class UsersAndGroupsAPI(object):
     '''
     def __init__(self):
         '''Initialise'''
+        self._iamSrv = MultiIAMService()
         self._vomsSrv = MultiVOMSService()
+
 
     def update_usersandgroups(self):
         '''Updates the DIRAC CS from VOMS'''
@@ -92,89 +95,88 @@ class UsersAndGroupsAPI(object):
         usersInVOMS = DiracUsers()
         dead_VO_groups = set()
         #groupsInVOMS = set()
-        for vo in self._vomsSrv.vos:
-            gLogger.info('Processing information for %s VO...' % vo)
-            ## Get the VO name from VOMS
-            result = self._vomsSrv.admGetVOName(vo)
-            if not result['OK']:
-                gLogger.warn('Could not retrieve VOMS VO name for vo %s, '
-                             'skipping...' % vo)
-                dead_VO_groups.update(v for k, v in vomsMapping.items() if k.startswith('/%s' % vo))
-                continue
-            voNameInVOMS = result['Value']
-
-            ## Get the default DIRAC user group name from the VOMS role mapping
-            default_group = vomsMapping.get(voNameInVOMS)
-            if not default_group:
-                gLogger.warn('No default group for vo %s in mapping '
-                             '/Registry/VOMS/Mapping, expected something '
-                             'like %s_user = %s' % (voNameInVOMS,
-                                                    voNameInVOMS.strip('/'),
-                                                    voNameInVOMS))
-
-            ## Users
-            ################################################################
-            suspended_members = self._vomsSrv.getSuspendedMembers(vo)
-            result = self._vomsSrv.admListMembers(vo)
-            if not result['OK']:
-                gLogger.warn('Could not retrieve registered user entries in '
-                             'VOMS for VO %s, skipping...' % vo)
-                continue
-            for user in result['Value']:
-                ## New user check
-                if not usersInVOMS.get(user['DN']):
-                    user_nick = dirac_name(user)
-                    if not user_nick:
-                        gLogger.error("Empty nickname for DN %s, skipping "
-                                      "user..." % user['DN'])
-                        continue
-                    ## mangle user nickname if it already exists
-                    user['DiracName'] = usersInVOMS.nextValidName(user_nick)
-
-                ## all users
-                mail = user.pop('mail', None)
-                if mail:  # Catches '' and [] as well as None
-                    usersInVOMS.setdefault(user['DN'], user)\
-                               .setdefault('Email', set())\
-                               .add(mail)
-                if default_group and user['DN'] not in suspended_members:
-                    #groupsInVOMS.add(default_group)
-                    usersInVOMS.setdefault(user['DN'], user)\
-                               .setdefault('Groups', set())\
-                               .add(default_group)
-
-            ## Groups
-            ################################################################
-            result = self._vomsSrv.admListRoles(vo)
-            if not result['OK']:
-                gLogger.warn('Could not retrieve registered roles in VOMS '
-                             'for vo' % vo)
-                gLogger.warn('Will proceed to add users to any default '
-                             'defined groups.')
-                result['Value'] = ()
-            rolesInVOMS = (role for role in result['Value'] if role)
-
-            for role in rolesInVOMS:
-                dirac_group = vomsMapping.get(os.path.join(voNameInVOMS, role))
-                if not dirac_group:
-                    gLogger.error("Couldn't find DIRAC group for role %s in "
-                                  "mapping /Registry/VOMS/Mapping, skipping..."
-                                  % role)
-                    continue
-
-                result = self._vomsSrv.admListUsersWithRole(vo,
-                                                            voNameInVOMS,
-                                                            role)
+        for service in (self._vomsSrv, self._iamSrv):
+            for vo in service.vos:
+                gLogger.info(f'Processing information for {vo} VO using {service.serviceName}')
+                ## Get the VO name from VOMS
+                result = service.admGetVOName(vo)
                 if not result['OK']:
-                    gLogger.error("Couldn't list users with role %s, skipping"
-                                  % role)
+                    gLogger.warn('Could not retrieve VOMS VO name for vo %s, '
+                                 'skipping...' % vo)
+                    dead_VO_groups.update(v for k, v in vomsMapping.items() if k.startswith('/%s' % vo))
                     continue
-                for groupuser in result['Value']:
-                    gdn = groupuser['DN']
-                    if gdn in usersInVOMS and gdn not in suspended_members:
-                        #groupsInVOMS.add(dirac_group)
-                        usersInVOMS[gdn].setdefault('Groups', set())\
-                                        .add(dirac_group)
+                voNameInVOMS = result['Value']
+                ## Get the default DIRAC user group name from the VOMS role mapping
+                default_group = vomsMapping.get(voNameInVOMS)
+                if not default_group:
+                    gLogger.warn('No default group for vo %s in mapping '
+                                 '/Registry/VOMS/Mapping, expected something '
+                                 'like %s_user = %s' % (voNameInVOMS,
+                                                        voNameInVOMS.strip('/'),
+                                                        voNameInVOMS))
+                ## Users
+                ################################################################
+                suspended_members = service.getSuspendedMembers(vo)
+                result = service.admListMembers(vo)
+                if not result['OK']:
+                    gLogger.warn('Could not retrieve registered user entries in '
+                                 'VOMS for VO %s, skipping...' % vo)
+                    continue
+                for user in result['Value']:
+                    ## New user check
+                    if not usersInVOMS.get(user['DN']):
+                        user_nick = dirac_name(user)
+                        if not user_nick:
+                            gLogger.error("Empty nickname for DN %s, skipping "
+                                          "user..." % user['DN'])
+                            continue
+                        ## mangle user nickname if it already exists
+                        user['DiracName'] = usersInVOMS.nextValidName(user_nick)
+
+                    ## all users
+                    mail = user.pop('mail', None)
+                    if mail:  # Catches '' and [] as well as None
+                        usersInVOMS.setdefault(user['DN'], user)\
+                                   .setdefault('Email', set())\
+                                   .add(mail)
+                    if default_group and user['DN'] not in suspended_members:
+                        #groupsInVOMS.add(default_group)
+                        usersInVOMS.setdefault(user['DN'], user)\
+                                   .setdefault('Groups', set())\
+                                   .add(default_group)
+
+                ## Groups
+                ################################################################
+                result = service.admListRoles(vo)
+                if not result['OK']:
+                    gLogger.warn('Could not retrieve registered roles in VOMS '
+                                 'for vo' % vo)
+                    gLogger.warn('Will proceed to add users to any default '
+                                 'defined groups.')
+                    result['Value'] = ()
+                rolesInVOMS = (role for role in result['Value'] if role)
+
+                for role in rolesInVOMS:
+                    dirac_group = vomsMapping.get(os.path.join(voNameInVOMS, role))
+                    if not dirac_group:
+                        gLogger.error("Couldn't find DIRAC group for role %s in "
+                                      "mapping /Registry/VOMS/Mapping, skipping..."
+                                      % role)
+                        continue
+
+                    result = service.admListUsersWithRole(vo,
+                                                          voNameInVOMS,
+                                                          role)
+                    if not result['OK']:
+                        gLogger.error("Couldn't list users with role %s, skipping"
+                                      % role)
+                        continue
+                    for groupuser in result['Value']:
+                        gdn = groupuser['DN']
+                        if gdn in usersInVOMS and gdn not in suspended_members:
+                            #groupsInVOMS.add(dirac_group)
+                            usersInVOMS[gdn].setdefault('Groups', set())\
+                                            .add(dirac_group)
 
         ## End of VO loop
         ###################################################################
