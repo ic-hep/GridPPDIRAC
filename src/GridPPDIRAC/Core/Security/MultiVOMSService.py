@@ -49,7 +49,15 @@ class MultiVOMSService(object):
         result = gConfig.getSections('/Registry/VOMS/URLs')
         if not result['OK']:
             raise Exception(result['Message'])
-        self.__vos = result['Value']
+        # self.__vos = result['Value']
+        # cross check: Make sure this list does not include IAM VOs
+        candidate_vos = result['Value']
+        self.__vos = []
+        for vo in candidate_vos:
+            # if SyncProvider is set, it's an IAM VO, not voms
+            if gConfig.getValue(f"/Registry/VO/{vo}/SyncProvider", None) is not None:
+                continue
+            self.__vos.append(vo)
         for vo in self.__vos:
             result = gConfig.getOptionsDict('/Registry/VOMS/URLs/%s' % vo)
             if not result['OK']:
@@ -93,6 +101,10 @@ class MultiVOMSService(object):
     def vos(self):
         '''Return list of VOs'''
         return self.__vos
+
+    @property
+    def serviceName(self):
+        return "VOMS"
 
     def getSuspendedMembers(self, vo):
         voms_users = set(user['DN'] for user in self.__soapClients[vo]['Admin'].service.listMembers())
